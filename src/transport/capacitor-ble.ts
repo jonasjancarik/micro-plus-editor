@@ -1,3 +1,4 @@
+import { Capacitor } from '@capacitor/core';
 import { BleClient } from '@capacitor-community/bluetooth-le';
 import { REQUEST, RESPONSE, SERVICE, type BleTransport } from './types';
 
@@ -46,6 +47,8 @@ function remember(id: string): void {
 
 export class CapacitorBleTransport implements BleTransport {
   private chosen = remembered();
+  private refreshed = new Set<string>();
+  private scanAgain = false;
   private connected = false;
   private withoutResponse = false;
   private notifyListener: (data: Uint8Array) => void = () => {};
@@ -64,10 +67,10 @@ export class CapacitorBleTransport implements BleTransport {
   private async connectOnce(): Promise<void> {
     await BleClient.initialize({ androidNeverForLocation: true });
     // iPadOS only connects to a device the app has come across since it started, so a remembered amp is looked up first.
-    const known = this.chosen ? await BleClient.getDevices([this.chosen]).catch(() => []) : [];
+    const known = !this.scanAgain && this.chosen ? await BleClient.getDevices([this.chosen]).catch(() => []) : [];
     if (!known.length) {
       this.chosen = await findAmp();
-      remember(this.chosen);
+      this.scanAgain = false;
     }
     const chosen = this.chosen!;
     await BleClient.connect(chosen, () => {
@@ -75,10 +78,42 @@ export class CapacitorBleTransport implements BleTransport {
       this.disconnectListeners.forEach((listener) => listener());
     });
     this.connected = true;
-    const services = await BleClient.getServices(chosen);
-    const request = services.find((service) => service.uuid === SERVICE)
-      ?.characteristics.find((characteristic) => characteristic.uuid === REQUEST);
-    if (!request) throw new Error("This doesn't seem to be a Micro Plus, or it didn't answer as one. Switch it off and on, then try again.");
+    // Android can report a connection before the control characteristics are available.
+    const read = async () => {
+      const services = await BleClient.getServices(chosen);
+      const control = services.find(s => s.uuid.toLowerCase() === SERVICE);
+      const request = control?.characteristics.find(c => c.uuid.toLowerCase() === REQUEST);
+      const response = control?.characteristics.find(c => c.uuid.toLowerCase() === RESPONSE);
+      return { services, control, request, response };
+    };
+    let info = await read();
+    const initial = info.services.length;
+    let refresh = 'not requested';
+    if ((!info.request || !info.response) && Capacitor.getPlatform() === 'android') {
+      await sleep(750);
+      info = await read();
+      // Avoid repeatedly refreshing the GATT cache during automatic reconnects.
+      if ((!info.request || !info.response) && !this.refreshed.has(chosen)) {
+        this.refreshed.add(chosen);
+        try {
+          await BleClient.discoverServices(chosen);
+          refresh = 'completed';
+        } catch { refresh = 'failed'; }
+        await sleep(450);
+        info = await read();
+      }
+    }
+    const { services, control, request, response } = info;
+    if (!request || !response) {
+      // Keep the current ID for disconnect(), but scan on the next connection.
+      this.scanAgain = true;
+      try { localStorage.removeItem(REMEMBERED); } catch {}
+      const missing = !services.length ? 'G0 no services' : !control ? 'G1 no amp service' :
+        !request ? 'G2 no command channel' : 'G3 no reply channel';
+      const ids = (control?.characteristics ?? services).map(item => item.uuid.slice(0,8)).slice(0,12);
+      throw new Error(`BLE connected. ${missing}. Services ${initial} → ${services.length}. Refresh ${refresh}. ${control ? 'Channels' : 'Services'}: ${ids.join(', ') || 'none'}.`);
+    }
+    remember(chosen);
     this.withoutResponse = Boolean(request.properties.writeWithoutResponse);
     await BleClient.startNotifications(chosen, SERVICE, RESPONSE, (value) => {
       this.notifyListener(new Uint8Array(value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength)));
@@ -90,7 +125,8 @@ export class CapacitorBleTransport implements BleTransport {
     const chosen = await findAmp();
     const previous = this.chosen;
     this.chosen = chosen;
-    remember(chosen);
+    this.scanAgain = false;
+    this.refreshed.delete(chosen);
     if (previous && previous !== chosen) await BleClient.disconnect(previous).catch(() => {});
   }
 
